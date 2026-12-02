@@ -1,0 +1,11 @@
+# 本插件要插进 profile 的那一行。
+#
+# 关键：config.enabled 默认 false（与 Config schema 的默认值一致，这里写出来是
+# 为了让读这个文件的人一眼看到"默认关"这件事是刻意的）。
+# 装完不会打扰任何人；用户去 设置 → 插件 → Autonomy Gate 打开开关即可，
+# 不需要改这个文件、也不需要重启 DSH（字段都标了 .volatile()）。
+- insert:
+    - id: autonomy-gate
+      name: dsh-autonomy-gate
+      config:
+        enabled: false

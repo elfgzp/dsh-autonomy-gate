@@ -1,0 +1,47 @@
+{
+  "name": "dsh-autonomy-gate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Turn the G0-G6 completion criteria into a hard gate at agent/turn-stopping: a turn that has not met them is refused instead of closing.",
+  "type": "module",
+  "exports": {
+    ".": "./lib/index.js",
+    "./gates": "./lib/gates.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib/gates.js",
+    "lib/index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "scripts/*.mjs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "autonomy",
+    "gate",
+    "turn-stopping",
+    "workflow"
+  ],
+  "packageManager": "pnpm@10.32.1",
+  "license": "MIT",
+  "scripts": {
+    "check": "node --check lib/gates.js && node --check lib/index.js && node --input-type=module --eval \"const m = await import('./lib/index.js'); console.log('exports:', Object.keys(m).sort().join(', '))\"",
+    "test": "node scripts/verify-gates.mjs && node scripts/verify-blocking.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.18.5"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.3 <0.3.0",
+    "@deepseek-ai/cordis": "~4.0.5"
+  }
+}

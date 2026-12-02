@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Autonomy Gate",
+    "description": "Runs the G0-G6 completion criteria when a turn is about to close and refuses to close it when they do not hold. Off by default."
+  }
+}

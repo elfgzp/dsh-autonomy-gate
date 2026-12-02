@@ -1,0 +1,9 @@
+# 这个文件的存在是个 workaround，删掉它会让插件重新装不上。
+#
+# 背景：如果某些机器的 home 目录下放了 `~/pnpm-workspace.yaml`（把 home 当成
+# workspace root），pnpm 会向上查找并「误吞」本包，安装时报 workspace 相关错误。
+# 在本包里显式声明一个空的 workspace，可以把 workspace root 钉在这个目录，
+# 阻止 pnpm 继续向上找。
+#
+# `packages: []` 表示本包不属于任何 workspace 子包，就是它自己。不要删。
+packages: []

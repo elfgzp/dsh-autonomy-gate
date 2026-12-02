@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Autonomy Gate">
+  <rect width="64" height="64" rx="14" fill="#1F7A4D"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <!-- 七道横杠：G0–G6，全部闭合 -->
+    <path d="M14 15h36M14 22h36M14 29h36M14 36h36M14 43h36"/>
+    <!-- 门禁闩：最后一格还没过 -->
+    <path d="M14 50h20"/>
+    <circle cx="47" cy="50" r="6"/>
+    <path d="M44.5 50l2 2 4-4.5"/>
+  </g>
+</svg>

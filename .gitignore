@@ -1,0 +1,18 @@
+# 依赖
+node_modules/
+
+# 运行时产物
+*.log
+
+# 系统垃圾
+.DS_Store
+
+# lockfile 不入库（Lead 裁决 R3）
+#
+# 理由：本插件被 profile 以 `link:` 方式引用，是本地 bundle，不是发布到 npm
+# 的应用，lockfile 对使用者没有意义。反而有害——不同机器上 pnpm 版本不同
+# （本机全局 10.x，DSH 内置 11.x），提交任一版本的 lockfile 会让另一版本的
+# 使用者撞上 store 不匹配的冲突。
+# 依赖只有一个 @deepseek-ai/schemastery，package.json 里的 `~3.18.5` 已足够
+# 表达版本约束。
+pnpm-lock.yaml
