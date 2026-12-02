@@ -43,10 +43,13 @@
 理由是这类强拦截插件一旦默认开，所有人第一天就被卡住，然后它会被卸载 —— 那就等于没做。
 默认关还有一个好处：你可以先观察它判定得准不准，再决定要不要真的让它拦人。
 
-**怎么开**：设置 → 插件 → 自主性门禁 → 打开「总开关」。
+**怎么开**：改 profile 的 `cordis.patch.yml`，把 `config.enabled` 设成 `true`，然后重启 DSH。
+**不要去找设置页** —— DSH 的设置表单只投影带 `.volatile()` 的字段，本插件已经全部去掉了
+`.volatile()`（原因见下面「踩坑」第 1 条），所以它在设置页里不会出现表单。
 
-所有配置字段都带 `.volatile()`，**改完不需要重启 DSH**，下一个回合就生效。
-（实现上：listener 常驻注册，每次调用现读配置。关闭态由 listener 第一行早返保证零成本。）
+配置字段**不要**加 `.volatile()` —— 加了会让 `config?.enabled === true` 恒假、插件静默失效，
+而且零报错。代价是**改配置后需要重启 DSH（或让 profile 重载）才生效**。
+（实现上：listener 常驻注册，每次调用现读配置；关闭态由 listener 第一行早返保证零成本。）
 
 ---
 
@@ -113,6 +116,7 @@ dsh:
 ```yaml
 # 3) 手动注册：~/.dsh/profiles/<profile>/cordis.patch.yml
 #    把本仓库 cordis.patch.yml 里那条 insert 合并进去
+#    要启用就把 enabled 直接写成 true（设置页里没有这个开关，原因见「踩坑」第 1 条）
 - insert:
     - id: autonomy-gate
       name: dsh-autonomy-gate
@@ -121,16 +125,126 @@ dsh:
 ```
 
 ```bash
-# 4) 重启 DSH → 设置 → 插件 → Autonomy Gate → 打开总开关
+# 4) 重启 DSH（改 enabled 之后必须重启才生效）
 ```
 
-装完之后所有配置字段都标了 `.volatile()`，**改设置不需要重启 DSH**，下一个回合就生效。
+装完之后配置字段**不要**标 `.volatile()`（会让值解析成引用对象、插件静默失效，见「踩坑」）。
+代价是**改设置需要重启 DSH**（或让 profile 重载），不是下一个回合就生效。
 
 **改 profile 之前先备份 `package.json` 和 `cordis.patch.yml`** —— 这两个文件是
 profile 的装配清单，改错了会导致其他插件一起起不来。
 
 本仓库不碰任何人的 profile：它只包含插件本体，以及 `cordis.patch.yml`
 这一份待合并的片段。第 1–3 步的改动全部发生在 profile 里，不在这个仓库里。
+
+---
+
+## 踩坑
+
+这一节是**真机跑出来的**，不是推演。四条都出过事，代价是「插件看起来装好了，其实一次都没跑」。
+
+### 1. 给 config 字段加 `.volatile()` → 值变成引用对象，插件静默失效
+
+**症状**：安装成功、bundle 加载成功、`--dump-config` 显示 `enabled: true`、**零报错**，
+但门禁一次都没跑过（`.autonomy/checks.log` 从不落盘）。
+
+**根因**：`.volatile()` 的语义是「把这个字段解析成一个**稳定的配置引用**，值要用 `.get()` 读」，
+不是「让字段变成普通值」。所以直接比较恒假：
+
+```js
+z.object({ enabled: z.boolean().default(false).volatile() })({ enabled: true })
+// => { enabled: { get: [Function], [Symbol(cosmokit.volatile.write)]: [Function] } }
+// 期望的是 { enabled: true }
+```
+
+于是 `config?.enabled === true` 恒 `false` → 门禁永不运行。`JSON.stringify` 只序列化
+可枚举自有属性，而引用对象只有 `get` 和 symbol 键，所以**打印出来是 `{}`**，看起来像"空配置"。
+
+对照表（`@deepseek-ai/schemastery` **3.18.5 与 3.20.0-alpha.1 都复现**，不是版本偶发）：
+
+| 写法 | 解析结果 | `enabled === true` | 用 `.get()` 读 |
+|---|---|---|---|
+| 带 `.volatile()` | `{"enabled":{}}` | ❌ `false` | ✅ `true` |
+| 不带 `.volatile()` | `{"enabled":false}` | ❌ `false` | — |
+| 带 `.volatile()` + 传 `true` | `{"enabled":{}}` | ❌ `false` ← **传 true 也没用** | ✅ `true` |
+| 不带 `.volatile()` + 传 `true` | `{"enabled":true}` | ✅ `true` | — |
+
+**解法**：**不要加 `.volatile()`**，字段就是普通值。（如果你确实要 `volatile` 的热更新语义，
+那就必须全用 `config.enabled.get()` 读，**不能**任何一处直接比较 —— 混用是这份 bug 的真正来源。）
+
+**怎么验证**：在 `apply` 里把收到的 config 原样打出来（见第 2 条），看 `typeof config.enabled`。
+是 `object` 就说明还在引用形态；`boolean` 才对。
+
+> 附带代价：DSH 的设置表单只投影带 `.volatile()` 的字段。全都去掉之后，
+> **设置页不会出现本插件的表单**，配置只能改 `cordis.patch.yml` 再重启。这是刻意的取舍：
+> 宁可少一个表单，也不要一个"看起来能开关、实际开关无效"的插件。
+
+### 2. `--dump-config` 全绿 ≠ 插件能跑
+
+**症状**：`--dump-config` exit=0、能看到 `- id: autonomy-gate`、stderr 干净，
+于是认为装好了 —— 但插件根本没生效。
+
+**根因**：`--dump-config` 只证明「组合没报错、条目在树里」。它**不**证明：
+`apply` 真的被调用了、`apply` 收到的 config 是对的、listener 里读配置的方式是对的。
+第 1 条那个 bug 全程绿灯，因为配置**确实**传进来了 —— 只是被解析成了引用对象。
+
+**解法**：真跑一个回合，让插件在 `apply` 里打印实际收到的 config：
+
+```js
+export function apply(ctx, config) {
+  ctx.logger.info(`[<name>] config=${JSON.stringify(config)} typeof.enabled=${typeof config?.enabled}`)
+  // ...
+}
+```
+
+然后起一个隔离实例发一句话，在日志里确认这行出现、且值正确。
+**只有这一步能证明插件在工作。**
+
+**怎么验证**：日志里看到 `config={...}` 且 `typeof` 符合预期；再构造一次**该被拦**的场景，
+确认真的被拦。两者都过才算跑通。
+
+### 3. profile patch 只写 `- id:` 不 `insert` → `entry not found`，bundle 静默跳过
+
+**症状**：手改 `cordis.patch.yml` 之后，报 `entry not found`；更常见的是**什么都不报**，
+插件就是不出现、不加载。
+
+**根因**：patch 里的条目必须被 `insert:` 包住，否则它会被当成"修改一个已有条目"。
+那个 id 尚不存在 → `entry not found`；而 bundle 加载失败是**静默跳过**的，
+不阻止进程启动，所以「服务起来了」看起来一切正常。
+
+**解法**：
+
+```yaml
+# ❌ 错：当成修改已有条目
+- id: autonomy-gate
+  name: dsh-autonomy-gate
+
+# ✅ 对：insert 包住
+- insert:
+    - id: autonomy-gate
+      name: dsh-autonomy-gate
+      config:
+        enabled: true
+```
+
+**分工别搞混**：插件自带的 `cordis.patch.yml` 负责 `insert`（把它自己插进树里）；
+profile 的 patch 只负责**配值**（同一 id 的 `config`）。
+
+**怎么验证**：`--dump-config | grep -A5 autonomy-gate` 能看到条目；且启动日志里没有
+`entry not found` / `did not activate`。
+
+### 4. （附带）SSH heredoc 会吃掉 JS 转义
+
+**症状**：本地能跑的 JS，用 `ssh host <<'EOF' ... EOF` 写过去之后语法非法，
+报错位置还很奇怪。
+
+**根因**：heredoc 传输过程中 `\n`、`\t`、反引号等会被 shell 层处理掉，
+带转义的 JS（尤其是正则、模板字符串）会被破坏。
+
+**解法**：用 `scp` 传文件，或 `printf "%s\n" "行1" "行2" ...` 逐行写。
+
+**怎么验证**：写完在远端 `node --check <file>`；不过 `node --check` 只查语法，
+**import 解析要真 import 一次才暴露**。
 
 ---
 
@@ -316,8 +430,13 @@ Config.maxBlocks（默认 3）—— 同一回合最多拦 3 次
 | `skipAsPass` | `true` | `skip` 是否放行。默认放行 —— 纯文档任务不该被 G3 卡住。 |
 | `feedbackLanguage` | `zh` | 反馈语言（zh / en）。**见下方诚实清单**。 |
 
-设置页由 `ctx.settings.configure({ auto: true })` 把上面的 Config schema **自动投影成表单**，
-不需要写任何 React。
+改这些值的方式：编辑 profile 的 `cordis.patch.yml` 里 `autonomy-gate` 那条的 `config:`，**然后重启 DSH**。
+字段是普通的 schemastery 字段，**没有** `.volatile()`，所以不热更新（为什么不加见「踩坑」第 1 条）。
+
+代码里仍然保留了 `ctx.settings.configure({ auto: true })`（把 Config schema 投影成设置表单的调用），
+但因为字段全都不带 `.volatile()`，DSH 的 `volatileForm()` 会返回 `undefined`，
+**设置页里不会出现本插件的表单**。这个调用留着是为了将来 DSH 支持投影普通字段时不用改代码，
+不要据此以为设置页能改配置。
 
 ---
 
@@ -332,7 +451,7 @@ Config.maxBlocks（默认 3）—— 同一回合最多拦 3 次
    ② 每个「已修复」要能指到一条 `EXIT 0`；③ 每个数字要能在 `checks.log` 里找到来源。
    ②③ 需要语义分析（判断哪句话是"修复"、哪个数字对应哪条日志），**做不到确定性判定，
    所以没有实现**，只做了 ① 的可机检部分 + 证据指针白名单。G6 因此是七道门禁里最弱的一道。
-2. **`feedbackLanguage` 只存不用。** 配置项存在、能在设置页显示，但反馈文本目前**硬编码中文**，
+2. **`feedbackLanguage` 只存不用。** 配置项存在、能在 schema 里看到，但反馈文本目前**硬编码中文**，
    没有真正按 en 渲染。留着这个字段是因为删掉它会让 schema 变更；但它现在是个**摆设**，
    不要以为切 en 会变英文。
 3. **G5 没硬编码五个中文键名。** 规格给了固定的五格（MR 链接 / 部署地址 / 审批链接 / 验证证据 / 回滚方式），
