@@ -552,24 +552,68 @@ Config.maxBlocks（默认 3）—— 同一回合最多拦 3 次
 
 ## 状态落盘
 
-全部落在**会话工作目录下**的 `.autonomy/`（`agent.session.header.cwd`）。
-**不许只放内存** —— 会话重启就没了，而规格 §6.3 明确要求跨会话续跑靠这些文件，不是靠对话记忆。
+**两类文件，两种作用域 —— 这是本插件最容易改错的地方。**
+
+| 类别 | 包含 | 落在哪 | 为什么 |
+|---|---|---|---|
+| **任务交付物** | `TASK.md` `CHECKS.md` `deliverables.txt` `test.log` `e2e-matrix.md` `RECEIPT.md` `REPORT_DRAFT.md` | `<cwd>/.autonomy/` | 任务声明了什么，同一个工作目录下的所有会话看的是**同一份** |
+| **运行时状态** | `checks.log` `snapshot-*.json` `snapshot.current/prev` `BLOCKED.md` | `<cwd>/.autonomy/sessions/<sessionId>/` | 这个会话跑到哪了，**每个会话各自一份** |
+
+> **一句话：任务声明了什么按 cwd；这个会话跑到哪了按会话。**
 
 ```
 <会话 cwd>/.autonomy/
-├── TASK.md            # 目标清单（插件只读）
-├── CHECKS.md          # 验收命令清单（插件只读）
-├── deliverables.txt   # 交付物路径，每行一个，相对 cwd（插件只读）
-├── test.log           # 单测输出（G3 读）
-├── e2e-matrix.md      # 端测矩阵（G4 读）
-├── RECEIPT.md         # 交付回执（G5 读）
-├── REPORT_DRAFT.md    # 报告草稿（G6 读）
-├── checks.log         # 插件写：每轮追加一行判定结果
-├── snapshot-<turn>.json  # 插件写：每轮一份完整快照
-├── snapshot.current      # 插件写：本轮快照（下一轮拿它比）
-├── snapshot.prev         # 插件写：上一轮快照
-└── BLOCKED.md         # 插件写：空转 / 达到拦截上限时追加
+├── TASK.md              # 交付物（共同）
+├── CHECKS.md            # 交付物（共同）
+├── deliverables.txt     # 交付物（共同）
+├── test.log             # 交付物（共同，G3 读）
+├── e2e-matrix.md        # 交付物（共同，G4 读）
+├── RECEIPT.md           # 交付物（共同，G5 读）
+├── REPORT_DRAFT.md      # 交付物（共同，G6 读）
+└── sessions/
+    └── <sessionId>/         # 每个会话一个目录
+        ├── checks.log       # 本会话每轮判定
+        ├── snapshot-<turn>.json
+        ├── snapshot.current
+        ├── snapshot.prev
+        └── BLOCKED.md
 ```
+
+### 为什么必须按会话隔离（真实事故）
+
+早先版本把运行时状态也放在 `<cwd>/.autonomy/` 根上，于是**同一个工作目录下的所有会话
+共用一个 `checks.log`**。实测某 cwd 下有 **142 个会话**共用同一个文件，日志里 turn 号在
+`13` 和 `3` 之间反复回落：
+
+```
+turn=12, turn=3, turn=3, turn=13, turn=13, ..., turn=3, turn=3, turn=13, ...
+```
+
+`turn` 是**每个会话独立**的单调计数器，单会话内不可能出现 `13 → 3`。
+这只能是两个以上会话在互相覆盖。
+
+**危害不只是日志脏**：`snapshot.current` 被别的会话改掉之后，「连续两轮相同」这个
+空转判据的**前提本身就不成立**了 —— 判据会在完全无关的时机误触发。
+
+**判据（一行）**：某个状态目录下出现两个以上 turn 号即中招
+
+```bash
+grep -o "turn=[0-9]*" <cwd>/.autonomy/sessions/<id>/checks.log | sort -u | wc -l   # 应恒为 1
+```
+
+### 拿不到 sessionId 怎么办
+
+退回 `<cwd>/.autonomy/`（旧行为）并记一条 `warn`，**不用时间戳/PID 编造一个**。
+编造的值会把状态写到下次找不回来的地方，制造比原 bug 更难查的问题。
+
+`sessionId` 取自 `agent.session.header.id`。DSH 的 `SessionHeader` 里 `id` 是 **required**、
+`cwd` 是 **optional** —— 所以拿 cwd 当状态键不但会撞车，subagent 场景还可能直接取不到。
+
+### 向后兼容
+
+首次升级到按会话隔离的版本时，**不读**旧的 `<cwd>/.autonomy/checks.log`：
+那个文件可能是别的会话写的，读它就是把 bug 带回来。代价是丢一次历史快照比较，
+退化为「首轮无快照，不判空转」（`detectIdle(previous=null)` 的自然行为），安全。
 
 `checks.log` 里的一行长这样，人眼能读、也能直接 `diff`：
 
