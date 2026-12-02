@@ -43,13 +43,19 @@
 理由是这类强拦截插件一旦默认开，所有人第一天就被卡住，然后它会被卸载 —— 那就等于没做。
 默认关还有一个好处：你可以先观察它判定得准不准，再决定要不要真的让它拦人。
 
-**怎么开**：改 profile 的 `cordis.patch.yml`，把 `config.enabled` 设成 `true`，然后重启 DSH。
-**不要去找设置页** —— DSH 的设置表单只投影带 `.volatile()` 的字段，本插件已经全部去掉了
-`.volatile()`（原因见下面「踩坑」第 1 条），所以它在设置页里不会出现表单。
+**怎么开**：**设置 → 插件 → 自主性门禁 → 总开关**（设置页会自动出现，见下）。
+也可以改 profile 的 `cordis.patch.yml` 把 `config.enabled` 设成 `true`。
 
-配置字段**不要**加 `.volatile()` —— 加了会让 `config?.enabled === true` 恒假、插件静默失效，
-而且零报错。代价是**改配置后需要重启 DSH（或让 profile 重载）才生效**。
-（实现上：listener 常驻注册，每次调用现读配置；关闭态由 listener 第一行早返保证零成本。）
+改完**不需要重启 DSH**，下一个回合就生效 —— 配置字段都带 `.volatile()`，
+listener 常驻注册、每次调用现读配置，关闭态由 listener 第一行早返保证零成本。
+
+> 配置字段**必须**带 `.volatile()`，两个理由缺一不可：
+> 1. **不带，设置页整条消失** —— DSH 的设置表单只投影带 `.volatile()` 的字段；
+>    一个都没有时 `volatileForm()` 返回 `undefined`，`describe()` 会**丢弃整条记录**，
+>    用户在设置里根本看不到这个插件。
+> 2. **带了，字段值是引用对象**（要用 `.get()` 读）—— 所以读取时一律过 `plain()`。
+>
+> 声明 `.volatile()` + 读取用 `plain()`，两者必须配套。只做一半就是「踩坑」第 1 条。
 
 ---
 
@@ -116,7 +122,7 @@ dsh:
 ```yaml
 # 3) 手动注册：~/.dsh/profiles/<profile>/cordis.patch.yml
 #    把本仓库 cordis.patch.yml 里那条 insert 合并进去
-#    要启用就把 enabled 直接写成 true（设置页里没有这个开关，原因见「踩坑」第 1 条）
+#    要启用就把 enabled 写成 true；装好后也可以直接在设置页里打开
 - insert:
     - id: autonomy-gate
       name: dsh-autonomy-gate
@@ -128,8 +134,9 @@ dsh:
 # 4) 重启 DSH（改 enabled 之后必须重启才生效）
 ```
 
-装完之后配置字段**不要**标 `.volatile()`（会让值解析成引用对象、插件静默失效，见「踩坑」）。
-代价是**改设置需要重启 DSH**（或让 profile 重载），不是下一个回合就生效。
+装完之后配置字段**必须**标 `.volatile()`（否则设置页整条消失），
+读取时必须过 `plain()`（否则门禁静默失效）—— 这两件事在代码里已经做好了，
+改动 `Config` 时别把任何一半拆掉，见「踩坑」第 1 条与 `scripts/verify-config.mjs`。
 
 **改 profile 之前先备份 `package.json` 和 `cordis.patch.yml`** —— 这两个文件是
 profile 的装配清单，改错了会导致其他插件一起起不来。
@@ -143,41 +150,111 @@ profile 的装配清单，改错了会导致其他插件一起起不来。
 
 这一节是**真机跑出来的**，不是推演。四条都出过事，代价是「插件看起来装好了，其实一次都没跑」。
 
-### 1. 给 config 字段加 `.volatile()` → 值变成引用对象，插件静默失效
+### 1. `.volatile()`：它是引用对象，不是 bug —— 但混着用会静默失效
 
-**症状**：安装成功、bundle 加载成功、`--dump-config` 显示 `enabled: true`、**零报错**，
-但门禁一次都没跑过（`.autonomy/checks.log` 从不落盘）。
+这一条是本项目反复踩了三轮的地方，值得写透。
 
-**根因**：`.volatile()` 的语义是「把这个字段解析成一个**稳定的配置引用**，值要用 `.get()` 读」，
-不是「让字段变成普通值」。所以直接比较恒假：
+**两个独立的坑，方向相反：**
+
+| | 症状 | 根因 |
+|---|---|---|
+| **坑 A** | 插件能跑，但**设置页整条消失** | 字段不带 `.volatile()` → `volatileForm()` 返回 `undefined` → `describe()` 丢弃整条记录 |
+| **坑 B** | 设置页在，但门禁**静默永不生效** | 字段带 `.volatile()` 但读取时直接比较 → 引用对象 `=== true` 恒假 |
+
+**必须同时做对这两件事，少一件就中一个坑。**
+
+#### 坑 A：不带 `.volatile()` → 设置页整条消失
+
+`dsh-settings` 的 `volatileForm()` 只认带 `meta.volatile` 的节点：
+
+```js
+function volatileForm(schema) {
+  if (schema.meta.volatile) return plainSchema(schema);
+  if (schema.type === "object") { /* 递归收子字段 */ 
+    return Object.keys(dict).length === 0 ? undefined : z.object(dict);
+  }
+  // 既没 volatile 也不是 object → undefined
+}
+```
+
+而 `describe()` 里：
+
+```js
+if (form === undefined) return []   // ← 整条记录被丢弃
+```
+
+后果比"表单为空"严重得多：**用户在设置页根本看不到这个插件**，
+`settings/describe` 的命名空间列表里也没有它，写入还会抛 `has no volatile fields`。
+
+#### 坑 B：带了 `.volatile()` 但读取时不 `.get()` → 静默失效
+
+`.volatile()` 的语义是「把这个字段暴露成一个**稳定的配置引用**」（为了支持热更新），
+所以值是引用对象而不是原始值：
 
 ```js
 z.object({ enabled: z.boolean().default(false).volatile() })({ enabled: true })
 // => { enabled: { get: [Function], [Symbol(cosmokit.volatile.write)]: [Function] } }
-// 期望的是 { enabled: true }
 ```
 
-于是 `config?.enabled === true` 恒 `false` → 门禁永不运行。`JSON.stringify` 只序列化
-可枚举自有属性，而引用对象只有 `get` 和 symbol 键，所以**打印出来是 `{}`**，看起来像"空配置"。
+诊断时最容易看错的一点：**`JSON.stringify` 出来是 `{}`**，因为引用对象只有 `get`
+（函数，不参与序列化）和一个 symbol 键（不参与序列化）。看起来像"解析成了空对象"，
+其实**值一直在 `get()` 里**：
 
-对照表（`@deepseek-ai/schemastery` **3.18.5 与 3.20.0-alpha.1 都复现**，不是版本偶发）：
+```js
+const v = parsed.enabled
+JSON.stringify(v)                  // '{}'          ← 误导
+Object.keys(v)                     // ['get']
+Object.getOwnPropertySymbols(v)    // [ Symbol(cosmokit.volatile.write) ]   ← 真相在这
+typeof v.get                       // 'function'
+v.get()                            // true          ← 值在这
+```
 
-| 写法 | 解析结果 | `enabled === true` | 用 `.get()` 读 |
-|---|---|---|---|
-| 带 `.volatile()` | `{"enabled":{}}` | ❌ `false` | ✅ `true` |
-| 不带 `.volatile()` | `{"enabled":false}` | ❌ `false` | — |
-| 带 `.volatile()` + 传 `true` | `{"enabled":{}}` | ❌ `false` ← **传 true 也没用** | ✅ `true` |
-| 不带 `.volatile()` + 传 `true` | `{"enabled":true}` | ✅ `true` | — |
+官方判据在 `@deepseek-ai/cosmokit`：
 
-**解法**：**不要加 `.volatile()`**，字段就是普通值。（如果你确实要 `volatile` 的热更新语义，
-那就必须全用 `config.enabled.get()` 读，**不能**任何一处直接比较 —— 混用是这份 bug 的真正来源。）
+```js
+function isVolatile(value) {
+  return typeof value === "object" && value !== null && write in value;
+}
+```
 
-**怎么验证**：在 `apply` 里把收到的 config 原样打出来（见第 2 条），看 `typeof config.enabled`。
-是 `object` 就说明还在引用形态；`boolean` 才对。
+于是 `config?.enabled === true` 恒 `false` → 门禁永不运行，**零报错**。
 
-> 附带代价：DSH 的设置表单只投影带 `.volatile()` 的字段。全都去掉之后，
-> **设置页不会出现本插件的表单**，配置只能改 `cordis.patch.yml` 再重启。这是刻意的取舍：
-> 宁可少一个表单，也不要一个"看起来能开关、实际开关无效"的插件。
+> 📌 这一条的教训不是"没验证"，而是**"验了但按错误假设解释现象"**。
+> 看到 `JSON.stringify` 出 `{}` 时，正确动作是查 `typeof v.get` 和
+> `Object.getOwnPropertySymbols`，而不是直接判定"解析成空对象"。
+
+#### 正确解法：声明 `.volatile()` + 读取一律过 `plain()`
+
+```js
+// 声明：每个字段都要
+enabled: z.boolean().default(false).description('...').volatile(),
+
+// 读取：每个字段都要过 plain()
+function plain(value, fallback) {
+  if (value === undefined || value === null) return fallback
+  if (typeof value === 'object' && typeof value.get === 'function') {
+    const got = value.get()
+    return got === undefined ? fallback : got
+  }
+  return value
+}
+
+const enabled = plain(config?.enabled, false) === true
+```
+
+`plain()` 同时兼容**引用对象**和**普通值**两种形态 —— 这点很重要：
+经过 loader 解析的是引用对象，而单元测试/早绑定路径拿到的是普通值。
+**混着用而不兼容，才是这份 bug 的真正来源。**
+
+六个字段（`enabled` / `maxBlocks` / `idleDetection` / `skipAsPass` / `stateDir` /
+`feedbackLanguage`）**全部**过 `plain()`，见 `resolveConfig()`。少写一个就是一处静默失效。
+
+#### 怎么防它再犯
+
+`scripts/verify-config.mjs` 用 40 条断言钉住这个契约：
+
+- `volatileForm(Config) !== undefined` + 逐个字段断言 `meta.volatile === true` ← 卡坑 A
+- `resolveConfig()` 对三种形态（真 volatile 引用 / 普通值 / 手搓引用）都解出正确值 ← 卡坑 B
 
 ### 2. `--dump-config` 全绿 ≠ 插件能跑
 
@@ -256,7 +333,7 @@ profile 的 patch 只负责**配值**（同一 id 的 `config`）。
 |---|---|---|
 | 1 | **G5 只校验非空，不校验固定键名** | 实现上只要求「所有 `键: 值` 行的值都非空」。**回执只写三格、三格都非空，也能过 G5。** 规格要求的五格（MR 链接 / 部署地址 / 审批链接 / 验证证据 / 回滚方式）没有被硬编码校验 —— 代价是松，换来的收益是自定义回执模板不会被误杀。 |
 | 2 | **G6 只做了最简单的证据指针检查，判不了语义层** | 只判断「含完成词的行里有没有证据指针」（`.autonomy/`、`.log`、`EXIT 0`、markdown 链接、`证据:`/`来源:`/`见 X`）。规格里 G6 的 ②「每个『已修复』要能指到一条 `EXIT 0`」和 ③「每个数字要能在 `checks.log` 里找到来源」**需要语义分析，没有实现**。G6 因此是七道门禁里最弱的一道。 |
-| 3 | **`agent.steer()` 在 turn-stopping 阶段能拦住 —— 这是从源码推论的，尚未在真实进程验证** | 推论依据：`turn()` 里事件是 `await this.dispatch.serial(...)`；`steer` → `send(input,'next-step',true)` → `inbox.splice` + `wakeDriver()`；`wakeDriver` 在 `phase.kind === 'running'` 时只置 `wakeRequested = true` 就返回，不会重入起第二个 driver。**但这一条没有在真实 DSH 进程里跑过。** 端到端脚本 `scripts/verify-blocking.mjs` 用的是手写假 agent（真 Context、真 `ctx.serial`、假 agent），验证了「插件收到事件会不会塞东西」，没验证「塞了之后回合是不是真的不关」。 |
+| 3 | ~~`agent.steer()` 能否拦住尚未验证~~ **已实测证实** | 在 devcloud 的独立 `DSH_HOME` 里跑真实回合（真 LLM、真 `dshturn` 循环）实锤：同一个 `turn` 上 `turn-stopping` 被触发 3 次（`G0=fail` → `BLOCKED` → `IDLE=1` → `BLOCKED` → `G0=pass`），回合确实没关；AI 还真去改了 `TASK.md`。后续又在**真实 web profile（27 个插件共存）**上复验通过，与 `dsh-agent-team-playbook`、`dsh-prompt-history` 无冲突。`scripts/verify-blocking.mjs` 仍保留为快速的离屏回归（真 Context、真 `ctx.serial`、假 agent）。 |
 
 此外还有 `feedbackLanguage` 只存不用、`deliverables.txt` 不支持通配符、不跑任何 shell 命令等
 若干打折之处，都写在下面的诚实清单里，没有藏着。
@@ -280,8 +357,14 @@ python3 -c "import yaml; yaml.safe_load(open('cordis.patch.yml')); print('cordis
 # 3) 七道门禁的判定单测（造假场景，验判定对不对）
 node scripts/verify-gates.mjs
 
-# 4) 端到端拦截验证（起真 Context，验回合到底拦不拦得住）
+# 4) 配置契约回归（防「设置页消失」和「静默失效」两个坑复发）
+node scripts/verify-config.mjs
+
+# 5) 端到端拦截验证（起真 Context，验回合到底拦不拦得住）
 node scripts/verify-blocking.mjs
+
+# 或者一条命令跑全部（152 条断言）
+npm test
 ```
 
 装进 profile 是 Lead 的动作（本仓库不含也不会改 profile）：把 `cordis.patch.yml`
@@ -428,15 +511,18 @@ Config.maxBlocks（默认 3）—— 同一回合最多拦 3 次
 | `maxBlocks` | `3` | 同一回合最多拦几次。到顶放行并写 `BLOCKED.md`。 |
 | `idleDetection` | `true` | 启用 §6.2 空转判据。 |
 | `skipAsPass` | `true` | `skip` 是否放行。默认放行 —— 纯文档任务不该被 G3 卡住。 |
+| `stateDir` | `.autonomy` | 状态目录名，相对会话工作目录。 |
 | `feedbackLanguage` | `zh` | 反馈语言（zh / en）。**见下方诚实清单**。 |
 
-改这些值的方式：编辑 profile 的 `cordis.patch.yml` 里 `autonomy-gate` 那条的 `config:`，**然后重启 DSH**。
-字段是普通的 schemastery 字段，**没有** `.volatile()`，所以不热更新（为什么不加见「踩坑」第 1 条）。
+**两种改法，都不用重启：**
 
-代码里仍然保留了 `ctx.settings.configure({ auto: true })`（把 Config schema 投影成设置表单的调用），
-但因为字段全都不带 `.volatile()`，DSH 的 `volatileForm()` 会返回 `undefined`，
-**设置页里不会出现本插件的表单**。这个调用留着是为了将来 DSH 支持投影普通字段时不用改代码，
-不要据此以为设置页能改配置。
+1. **设置页**（推荐）：设置 → 插件 → 自主性门禁。表单由
+   `ctx.settings.configure({ auto: true })` 把 `Config` schema 自动投影出来，不需要写 React。
+   每个字段的 `.description()` 就是表单里的说明文字。
+2. **改 profile**：编辑 `cordis.patch.yml` 里 `autonomy-gate` 那条的 `config:`，然后重载 profile。
+
+字段都带 `.volatile()`（设置页需要它才会渲染），所以运行时拿到的是**引用对象**，
+读取一律过 `plain()`（见「踩坑」第 1 条）。改完**下一个回合就生效**，无需重启。
 
 ---
 

@@ -35,7 +35,7 @@
   "license": "MIT",
   "scripts": {
     "check": "node --check lib/gates.js && node --check lib/index.js && node --input-type=module --eval \"const m = await import('./lib/index.js'); console.log('exports:', Object.keys(m).sort().join(', '))\"",
-    "test": "node scripts/verify-gates.mjs && node scripts/verify-blocking.mjs"
+    "test": "node scripts/verify-gates.mjs && node scripts/verify-config.mjs && node scripts/verify-blocking.mjs"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.18.5"
