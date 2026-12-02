@@ -14,6 +14,7 @@ import {
   PASS,
   SKIP,
   detectIdle,
+  hasPendingWork,
   gateG0,
   gateG1,
   gateG2,
@@ -392,14 +393,101 @@ eq('快照固定 7 行', snapA.trim().split('\n').length, 7)
 
 eq('快照首行是 G0', snapA.split('\n')[0], 'G0=fail')
 
-const idleSame = detectIdle(snapA, snapA)
-eq('两轮快照相同 → 判空转', idleSame.idle, true)
+// 空转判据现在需要语义前提：只有"确实有活可干"，"快照没变"才算空转。
+const WORK = { pending: true, reason: 'TASK.md 仍有未勾选的目标' }
+
+const idleSame = detectIdle(snapA, snapA, WORK)
+eq('有活可干 + 两轮快照相同 → 判空转', idleSame.idle, true)
 
 const snapB = serializeSnapshot({ G0: 'fail', G1: 'pass', G2: 'pass', G3: 'skip', G4: 'skip', G5: 'pass', G6: 'pass' })
-eq('快照有变化 → 不算空转', detectIdle(snapA, snapB).idle, false)
+eq('有活可干 + 快照有变化 → 不算空转', detectIdle(snapA, snapB, WORK).idle, false)
 
-eq('第一轮没有上一轮 → 不算空转', detectIdle(null, snapA).idle, false)
-eq('上一轮是空串 → 不算空转', detectIdle('', snapA).idle, false)
+eq('有活可干 + 第一轮没有上一轮 → 不算空转', detectIdle(null, snapA, WORK).idle, false)
+eq('有活可干 + 上一轮是空串 → 不算空转', detectIdle('', snapA, WORK).idle, false)
+
+// ---------------------------------------------------------------------------
+// ★ 空转误拦回归（真实事故：纯对话回合被判空转）
+//
+// 现场 checks.log：
+//   turn=4 G0=skip G1=skip ... G6=skip IDLE=1
+//   turn=4 BLOCKED round=1 failed=- idle=1
+// 用户当时只是在聊天：没有 TASK.md、没有交付物、没有验收变更，
+// 两轮快照逐字节相同 → 被判"没有推进" → 拦住。
+// ---------------------------------------------------------------------------
+
+const ALL_SKIP = serializeSnapshot({
+  G0: 'skip', G1: 'skip', G2: 'skip', G3: 'skip', G4: 'skip', G5: 'skip', G6: 'skip',
+})
+
+// ---- 反向断言：没有任何待办时，不许判空转 ----
+const noWork = hasPendingWork({ task: null, checks: null, deliverables: null, checksLog: null }, { blockedRound: 0 })
+eq('反向：无 TASK/CHECKS/deliverables → hasPendingWork 为 false', noWork.pending, false)
+eq(
+  '★ 反向：全 skip + 无任何待办 + 两轮快照相同 → 不许判空转（卡住误拦）',
+  detectIdle(ALL_SKIP, ALL_SKIP, noWork).idle,
+  false,
+)
+eq(
+  '反向：连 context 都不传 → 也不许判空转（拿不准时放行）',
+  detectIdle(ALL_SKIP, ALL_SKIP).idle,
+  false,
+)
+eq(
+  '反向：context 里 pending 为 false → 不许判空转',
+  detectIdle(ALL_SKIP, ALL_SKIP, { pending: false }).idle,
+  false,
+)
+
+// ---- 正向断言：有活没干完 + 两轮快照相同 → 仍然要判空转（别把功能修没了） ----
+const taskWork = hasPendingWork({ task: '- [ ] 写 README\n- [x] 已经做完' }, { blockedRound: 0 })
+eq('正向：TASK.md 有未勾选 → hasPendingWork 为 true', taskWork.pending, true)
+eq(
+  '★ 正向：有未勾选目标 + 两轮快照相同 → 仍要判空转',
+  detectIdle(ALL_SKIP, ALL_SKIP, taskWork).idle,
+  true,
+)
+
+const checksWork = hasPendingWork({ checks: '- G1 文件存在\n- G2 单测', checksLog: 'EXIT 0' }, { blockedRound: 0 })
+eq('正向：CHECKS.md 有 2 条只跑了 1 条 → hasPendingWork 为 true', checksWork.pending, true)
+eq(
+  '正向：验收没跑齐 + 快照相同 → 仍要判空转',
+  detectIdle(ALL_SKIP, ALL_SKIP, checksWork).idle,
+  true,
+)
+
+const deliverWork = hasPendingWork(
+  { deliverables: [{ path: 'a.js', exists: false, size: 0 }] },
+  { blockedRound: 0 },
+)
+eq('正向：交付物缺失 → hasPendingWork 为 true', deliverWork.pending, true)
+
+const blockedWork = hasPendingWork({}, { blockedRound: 1 })
+eq('正向：本轮已拦过一次 → hasPendingWork 为 true', blockedWork.pending, true)
+eq(
+  '正向：已拦过一次 + 快照相同 → 仍要判空转',
+  detectIdle(ALL_SKIP, ALL_SKIP, blockedWork).idle,
+  true,
+)
+
+// ---- 边界：不满足前提的几种写法都不能误判 ----
+eq(
+  '边界：CHECKS.md 跑齐了（EXIT 0 数 == 声明数）→ 不算有活',
+  hasPendingWork({ checks: '- G1 a', checksLog: 'EXIT 0' }, { blockedRound: 0 }).pending,
+  false,
+)
+eq(
+  '边界：交付物都存在且非空 → 不算有活',
+  hasPendingWork(
+    { deliverables: [{ path: 'a.js', exists: true, size: 10 }] },
+    { blockedRound: 0 },
+  ).pending,
+  false,
+)
+eq(
+  '边界：TASK.md 全部勾完 → 不算有活',
+  hasPendingWork({ task: '- [x] 做完了\n- [x] 也做完了' }, { blockedRound: 0 }).pending,
+  false,
+)
 
 // ---------------------------------------------------------------------------
 // 汇总
