@@ -69,7 +69,8 @@ listener 常驻注册、每次调用现读配置，关闭态由 listener 第一�
 > DSH 内置 pnpm 是 11.x，但 profile 的 node_modules 可能由 pnpm 10 安装。
 > 用 plugin_manager 安装会报 ERR_PNPM_UNEXPECTED_STORE。
 > 解法：用本机全局 pnpm 10 执行 pnpm add link:<repo>，再手动在
-> package.json 的 dsh.profile.bundles 加包名、在 cordis.patch.yml 加 insert 行。
+> package.json 的 dsh.profile.bundles 加包名。**不要**在 profile 里手写 insert 行
+> —— 本包自带 patch，已经 insert 过了（见「踩坑」第 4 条）。
 > ```
 
 **这条不是推测，是实测出来的：**
@@ -121,18 +122,23 @@ dsh:
 
 ```yaml
 # 3) 手动注册：~/.dsh/profiles/<profile>/cordis.patch.yml
-#    把本仓库 cordis.patch.yml 里那条 insert 合并进去
-#    要启用就把 enabled 写成 true；装好后也可以直接在设置页里打开
-- insert:
-    - id: autonomy-gate
-      name: dsh-autonomy-gate
-      config:
-        enabled: false          # 默认关，装完不拦任何人
+#    本仓库自带 cordis.patch.yml（package.json 的 dsh.bundle.patch 指向它），
+#    所以「把 autonomy-gate 插进树里」这一步**已经由包自己完成了**。
+#    你在这里**只写覆盖行**改配置，**绝对不要**再写一条 insert:（原因见「踩坑」第 4 条）。
+- id: autonomy-gate
+  name: dsh-autonomy-gate
+  config:
+    enabled: true             # 默认是 false；想装完就开就写 true
+    maxBlocks: 3              # 覆盖行的 config 是「整体替换」，不是深合并 —— 要写全
 ```
 
 ```bash
 # 4) 重启 DSH（改 enabled 之后必须重启才生效）
 ```
+
+> **装完先确认没有重复条目**：`dsh --profile <profile> --dump-config | grep -c "id: autonomy-gate"`
+> 必须是 **1**。是 `2` 就说明你既留了包的 insert、又手写了一条 insert —— 此时插件不会报错，
+> 但**设置页里它整行都不出现**（`configEditor.entries()` 会过滤掉非唯一的 id）。
 
 装完之后配置字段**必须**标 `.volatile()`（否则设置页整条消失），
 读取时必须过 `plain()`（否则门禁静默失效）—— 这两件事在代码里已经做好了，
@@ -148,7 +154,7 @@ profile 的装配清单，改错了会导致其他插件一起起不来。
 
 ## 踩坑
 
-这一节是**真机跑出来的**，不是推演。四条都出过事，代价是「插件看起来装好了，其实一次都没跑」。
+这一节是**真机跑出来的**，不是推演。五条都出过事，代价是「插件看起来装好了，其实一次都没跑」。
 
 ### 1. `.volatile()`：它是引用对象，不是 bug —— 但混着用会静默失效
 
@@ -265,11 +271,11 @@ const enabled = plain(config?.enabled, false) === true
 `apply` 真的被调用了、`apply` 收到的 config 是对的、listener 里读配置的方式是对的。
 第 1 条那个 bug 全程绿灯，因为配置**确实**传进来了 —— 只是被解析成了引用对象。
 
-**解法**：真跑一个回合，让插件在 `apply` 里打印实际收到的 config：
+**解法**：真跑一个回合，让插件在 `apply` 里打印 `plain()` 解出来的**值**：
 
 ```js
 export function apply(ctx, config) {
-  ctx.logger.info(`[<name>] config=${JSON.stringify(config)} typeof.enabled=${typeof config?.enabled}`)
+  ctx.logger.info(`[<name>] enabled=${JSON.stringify(plain(config?.enabled, false))}`)
   // ...
 }
 ```
@@ -277,40 +283,80 @@ export function apply(ctx, config) {
 然后起一个隔离实例发一句话，在日志里确认这行出现、且值正确。
 **只有这一步能证明插件在工作。**
 
-**怎么验证**：日志里看到 `config={...}` 且 `typeof` 符合预期；再构造一次**该被拦**的场景，
-确认真的被拦。两者都过才算跑通。
+> ⚠️ **别用 `typeof config.enabled === 'object'` 当判据。** 带 `.volatile()` 的字段
+> **本来就该是**引用对象（见第 1 条），`typeof` 出 `object` 是**正常形态、不是错误**。
+> 这次就因为拿它当"出错了"的证据，把结论搞反过一轮。要看的是 `plain()` 解出来的值。
 
-### 3. profile patch 只写 `- id:` 不 `insert` → `entry not found`，bundle 静默跳过
+**怎么验证**：日志里 `enabled=true`（而不是 `false`/`undefined`）；
+再构造一次**该被拦**的场景，确认真的被拦。两者都过才算跑通。
 
-**症状**：手改 `cordis.patch.yml` 之后，报 `entry not found`；更常见的是**什么都不报**，
-插件就是不出现、不加载。
+### 3. profile 里该写 `insert:` 还是覆盖行 —— 看插件**有没有自带 patch**
 
-**根因**：patch 里的条目必须被 `insert:` 包住，否则它会被当成"修改一个已有条目"。
-那个 id 尚不存在 → `entry not found`；而 bundle 加载失败是**静默跳过**的，
-不阻止进程启动，所以「服务起来了」看起来一切正常。
+**这条最容易搞反，因为答案取决于插件形态。判据只有一句：**
+
+> **插件包自带 `cordis.patch.yml` → profile 只写覆盖行 `- id:`，绝不再写 `insert:`。**
+> **插件包不带 patch → profile 才需要 `insert:`。**
+
+本插件属于**前者**（`package.json` 的 `dsh.bundle.patch` 指向自带的 `cordis.patch.yml`，
+那条 `insert:` 在装包时就已经执行了）。所以 profile 里只写覆盖行。
+
+`insert:` 是**追加**一个新条目；覆盖行是**修改**一个已存在条目。两者语义不同：
+对一个尚不存在的 id 写覆盖行，会得到 `patch: entry "x" not found` 的 warn；
+而重复 insert 会插出两条同 id 条目 —— 那是第 4 条要讲的高危坑。
+
+**怎么验证**：`--dump-config | grep -c "id: autonomy-gate"` 必须是 **1**；
+启动日志里没有 `entry not found` / `did not activate`。
+
+### 4. 插件自带 patch 时又手写 `insert:` → 整条记录被静默丢弃（**最坑**）
+
+**症状**（两种，且都不像"插错了"）：
+- 设置页里这个插件**整行都不出现**；
+- 若从设置页保存，报 `Configuration for "autonomy-gate" is overridden by a home patch or command-line overlay`；
+- `--dump-config` **仍然 exit=0、不报任何错**，但该 id 出现**两次**。
+
+**根因**：包自带的 patch 已经 `insert:` 过 `autonomy-gate`。profile 再写一条 `insert:` →
+树里出现两条同 id 条目 → `configEditor.entries()` 里的去重把它俩一起排除：
+
+```js
+const counts = new Map()
+for (const entry of candidates) counts.set(entry.options.id, (counts.get(entry.options.id) ?? 0) + 1)
+return candidates.filter((entry) => counts.get(entry.options.id) === 1)   // ← 只留唯一的
+```
+
+计数为 2 → **两条都被过滤掉** → 设置页不渲染。这是 filter，不是"取第一条"。
+
+**杀伤力**：症状与「插件本身没修好」**一模一样**。实测中有一次据此判定"修复无效"，
+差点回滚一个正确的修复。**设置页不出现时，先查 patch 有没有重复 insert，再怀疑代码。**
 
 **解法**：
 
 ```yaml
-# ❌ 错：当成修改已有条目
-- id: autonomy-gate
-  name: dsh-autonomy-gate
-
-# ✅ 对：insert 包住
+# ❌ 错：包已经 insert 过，这是第二条 → 整条被丢弃
 - insert:
     - id: autonomy-gate
       name: dsh-autonomy-gate
       config:
         enabled: true
+
+# ✅ 对：覆盖行
+- id: autonomy-gate
+  name: dsh-autonomy-gate
+  config:
+    enabled: true
 ```
 
-**分工别搞混**：插件自带的 `cordis.patch.yml` 负责 `insert`（把它自己插进树里）；
-profile 的 patch 只负责**配值**（同一 id 的 `config`）。
+**注意：覆盖行的 `config` 是整体替换，不是深合并。** 实测：bundle 里写 `maxBlocks: 5`，
+覆盖行只写 `enabled: true`，结果 `maxBlocks` 直接消失、回落成 schema 默认值 `3`。
+所以覆盖行**要把 config 写全**。本插件恰好 bundle 默认值与 schema 默认值一致，
+只写 `enabled` 也不会出事 —— 但那是巧合，不是契约。
 
-**怎么验证**：`--dump-config | grep -A5 autonomy-gate` 能看到条目；且启动日志里没有
-`entry not found` / `did not activate`。
+**怎么验证**：
 
-### 4. （附带）SSH heredoc 会吃掉 JS 转义
+```bash
+dsh --profile <profile> --dump-config | grep -c "id: autonomy-gate"    # 必须 1
+```
+
+### 5. （附带）SSH heredoc 会吃掉 JS 转义
 
 **症状**：本地能跑的 JS，用 `ssh host <<'EOF' ... EOF` 写过去之后语法非法，
 报错位置还很奇怪。
@@ -367,8 +413,10 @@ node scripts/verify-blocking.mjs
 npm test
 ```
 
-装进 profile 是 Lead 的动作（本仓库不含也不会改 profile）：把 `cordis.patch.yml`
-里那一条 insert 合并进 `~/.dsh/profiles/<name>/cordis.patch.yml` 即可。
+装进 profile 是 Lead 的动作（本仓库不含也不会改 profile）：**把包加进 bundles 即可**，
+`autonomy-gate` 这一条由包自带的 `cordis.patch.yml` 自动 insert。
+要改默认值就在 profile 里写**覆盖行**（`- id: autonomy-gate`），**不要**手写 `insert:`
+—— 重复 insert 会让整条记录被静默丢弃，见「踩坑」第 4 条。
 
 ---
 
